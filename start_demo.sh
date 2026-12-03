@@ -4,8 +4,7 @@ set -u
 # Local multi-peer demo script. Run from the project checkout root.
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 
-TORRENTS_DIR="torrents"
-DEMO_ROOT="demo_runtime"
+TRACKER_MODE="${TRACKER_MODE:-auto}"
 BASE_CLIENT_CFG="${CLIENT_CFG:-clientThreadConfig.cfg}"
 
 TRACKER_HOST="csa-linux02"
@@ -16,7 +15,7 @@ UPDATE_INTERVAL="15"
 SMALL_FILE="small.bin"
 LARGE_FILE="large.bin"
 SMALL_BYTES=65536
-LARGE_BYTES=10485760 # Adjust after timing a rehearsal (10 MiB by default).
+LARGE_BYTES="${LARGE_BYTES:-10485760}" # Calibrate on the demo network.
 MIN_LARGE_SECONDS=80
 
 PIDS=()
@@ -60,6 +59,25 @@ load_client_thread_config() {
 }
 
 load_client_thread_config "$BASE_CLIENT_CFG"
+case "$TRACKER_MODE:$TRACKER_HOST" in
+    auto:localhost|auto:127.*) TRACKER_MODE=local ;;
+    auto:*) TRACKER_MODE=external ;;
+    local:*|external:*) ;;
+    *) echo "Set TRACKER_MODE to auto, local, or external." >&2; exit 1 ;;
+esac
+if [[ "$TRACKER_MODE" == local ]]; then
+    mapfile -t tracker_config < sconfig || exit 1
+    TRACKER_HOST=127.0.0.1
+    TRACKER_PORT="${tracker_config[0]}"
+    TRACKER_EXPIRATION="${tracker_config[2]:-900}"
+elif [[ "$PEER_IP" == 127.* ]]; then
+    echo "Set peer_ip in CLIENT_CFG to this host's LAN IPv4 for an external tracker." >&2
+    exit 1
+fi
+
+# A fresh run keeps previous logs, tracker records, and download state intact.
+DEMO_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/cs4390-demo.XXXXXX") || exit 1
+echo "Demo files: $DEMO_ROOT"
 
 cleanup() {
     trap - INT TERM EXIT
@@ -74,13 +92,9 @@ cleanup() {
     echo "Demo cleanup complete."
 }
 
-trap cleanup INT TERM EXIT
-
-echo "=== Cleaning old builds and stale .track files ==="
-make clean || exit 1
-rm -rf -- "$DEMO_ROOT"
-mkdir -p -- "$TORRENTS_DIR"
-rm -f -- ./*.track "$TORRENTS_DIR"/*.track
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "=== Compiling project ==="
 make || { echo "Compilation failed!" >&2; exit 1; }
@@ -134,7 +148,7 @@ launch_peer() {
 
     {
         printf "%b" "$cmd_script"
-        sleep 3600
+        exec sleep 3600
     } > "$fifo" &
     local feeder_pid=$!
     PIDS+=("$feeder_pid")
@@ -172,6 +186,11 @@ stop_peer() {
     echo "${label} terminated"
 }
 
+# Use Linux uptime so wall-clock corrections cannot change the measured duration.
+monotonic_ms() {
+    awk '{printf "%.0f\n", $1 * 1000}' /proc/uptime
+}
+
 # Time one real large-file transfer using Peer 3's downloader log.
 # The downloader prints 'Requesting large.bin' when it begins processing
 # the transfer and 'Complete ...large.bin (MD5 verified: ...)' on success.
@@ -185,7 +204,7 @@ monitor_large_download() {
     printf 'Peer3 large.bin timing: waiting for download start\n' | tee "$results"
     while :; do
         if grep -Fq "[Downloader] Requesting ${LARGE_FILE} (" "$log" 2>/dev/null; then
-            start_ms=$(date +%s%3N)
+            start_ms=$(monotonic_ms)
             printf 'Peer3 large.bin START: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" | tee -a "$results"
             break
         fi
@@ -198,7 +217,7 @@ monitor_large_download() {
 
     while :; do
         if grep -Eq "\[Downloader\] Complete .*${LARGE_FILE} \(MD5 verified:" "$log" 2>/dev/null; then
-            end_ms=$(date +%s%3N)
+            end_ms=$(monotonic_ms)
             break
         fi
         if ! kill -0 "$peer3_CLI_PID" 2>/dev/null; then
@@ -241,19 +260,34 @@ print_peer_snapshot() {
     done
 }
 
-echo "=== t = 0s: Starting tracker and seed peers ==="
-./tracker > "$DEMO_ROOT/tracker.log" 2>&1 &
-TRACKER_PID=$!
-PIDS+=("$TRACKER_PID")
-# ./tracker > "$DEMO_ROOT/tracker.log" 2>&1 &
-# TRACKER_PID=$!
-# PIDS+=("$TRACKER_PID")
-
-sleep 1
-if ! kill -0 "$TRACKER_PID" 2>/dev/null; then
-    echo "ERROR: Tracker failed to start (check $DEMO_ROOT/tracker.log)." >&2
-    exit 1
+echo "=== t = 0s: Starting seed peers ($TRACKER_MODE tracker) ==="
+DEMO_START=$SECONDS
+if [[ "$TRACKER_MODE" == local ]]; then
+    tracker_dir="$DEMO_ROOT/local_tracker"
+    mkdir -p "$tracker_dir" || exit 1
+    printf '%s\ntorrents\n%s\n' "$TRACKER_PORT" "$TRACKER_EXPIRATION" > "$tracker_dir/sconfig"
+    tracker_bin="$PWD/tracker"
+    (cd "$tracker_dir" && exec "$tracker_bin") > "$DEMO_ROOT/tracker.log" 2>&1 &
+    TRACKER_PID=$!
+    PIDS+=("$TRACKER_PID")
+    sleep 1
+    if ! kill -0 "$TRACKER_PID" 2>/dev/null; then
+        echo "ERROR: Tracker failed to start (check $DEMO_ROOT/tracker.log)." >&2
+        exit 1
+    fi
+else
+    echo "Using external tracker $TRACKER_HOST:$TRACKER_PORT"
 fi
+
+wait_until() {
+    local remaining=$((DEMO_START + $1 - SECONDS))
+    if ((remaining > 0)); then
+        sleep "$remaining" &
+        local delay_pid=$!
+        PIDS+=("$delay_pid")
+        wait "$delay_pid"
+    fi
+}
 
 launch_peer "Peer1" "peer1" 9101 "1\n${SMALL_FILE}\nSmall_Demo_File\n"
 echo "Peer1: createtracker ${SMALL_FILE} initiated"
@@ -261,7 +295,7 @@ launch_peer "Peer2" "peer2" 9102 "1\n${LARGE_FILE}\nLarge_Demo_File\n"
 echo "Peer2: createtracker ${LARGE_FILE} initiated"
 
 echo "=== Waiting 30s before starting Peers 3 to 8 ==="
-sleep 30
+wait_until 30
 
 echo "=== t ≈ 30s: Starting Peers 3 to 8 (LIST -> GET both files) ==="
 for i in $(seq 3 8); do
@@ -276,12 +310,12 @@ for i in $(seq 3 8); do
 done
 
 echo "=== Waiting 60s (total 1m 30s) before starting Peers 9 to 13 and stopping Peers 1 & 2 ==="
-sleep 50
+wait_until 80
 
 echo "=== ~t = 80s: Download progress check (Peers 3 to 8) ==="
 print_peer_snapshot 3 8
 
-sleep 10
+wait_until 90
 
 echo "=== t ≈ 90s: Starting Peers 9 to 13 ==="
 for i in $(seq 9 13); do

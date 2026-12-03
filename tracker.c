@@ -278,9 +278,18 @@ static void handle_update(int fd, const protocol_request_t *req) {
         unsigned long long first, end;
         long long timestamp = 0;
         if (is_peer_entry(line, ip, sizeof(ip), &port, &first, &end, &timestamp)) {
-            /* The requesting peer gets a fresh entry below. */
-            if (strcmp(ip, req->ip_address) == 0 && port == req->port) continue;
             if (timestamp <= 0 || (long long)now - timestamp > dead_peer_seconds) continue;
+            if (strcmp(ip, req->ip_address) == 0 && port == req->port) {
+                /* Keep this live endpoint's other ranges and merge them below. */
+                if (filesize && first < (uint64_t)filesize) {
+                    if (end >= (uint64_t)filesize) end = (uint64_t)filesize - 1;
+                    if (first <= end && add_range(&ranges, &count, &capacity, first, end)) {
+                        ok = 0;
+                        break;
+                    }
+                }
+                continue;
+            }
         }
         if (fputs(line, dst) == EOF) { ok = 0; break; }
     }
