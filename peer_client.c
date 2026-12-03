@@ -573,8 +573,11 @@ static void *periodic_update_thread(void *unused)
     (void)unused;
     unsigned elapsed = 0;
     while (!wait_for_shutdown(1)) {
-        /* Active jobs need to become sources during the demo, before the
-         * ordinary refresh interval for complete shared files elapses. */
+        if (++elapsed < config.update_interval) {
+            continue;
+        }
+        elapsed = 0;
+
         DIR *cache = opendir(metadata_directory);
         if (cache) {
             struct dirent *entry;
@@ -594,8 +597,7 @@ static void *periodic_update_thread(void *unused)
             }
             closedir(cache);
         }
-        if (++elapsed < config.update_interval) continue;
-        elapsed = 0;
+
         DIR *directory = opendir(config.shared_dir);
         struct dirent *entry;
         if (directory == NULL) {
