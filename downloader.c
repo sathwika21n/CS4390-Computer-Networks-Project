@@ -564,6 +564,8 @@ done:
 }
 
 static const char *download_track(const char *directory, const char *shared, track_file *track) {
+    struct timespec start_time = {0}, end_time = {0};
+    int timer_started = 0;
     char output[4096], state[4096], job_path[4096], part[4096];
     if (snprintf(output, sizeof(output), "%s/%s", directory, track->name) >= (int)sizeof(output) ||
         snprintf(state, sizeof(state), "%s/.downloader", directory) >= (int)sizeof(state) ||
@@ -609,6 +611,7 @@ static const char *download_track(const char *directory, const char *shared, tra
             }
         }
         fprintf(stderr, "[Downloader] Requesting %s (%" PRIu64 " bytes)\n", track->name, track->size);
+        timer_started = (clock_gettime(CLOCK_MONOTONIC, &start_time) == 0);
         run_workers(&job);
         error = "Download incomplete; GET the tracker again to resume";
         if (job.failures) goto done;
@@ -634,6 +637,15 @@ static const char *download_track(const char *directory, const char *shared, tra
         unlinkat(root, track->name, AT_REMOVEDIR))
         fprintf(stderr, "[Downloader] Could not remove all resume state for %s\n", track->name);
     fprintf(stderr, "[Downloader] Complete %s (MD5 verified: %s)\n", output, track->md5);
+    if (timer_started && clock_gettime(CLOCK_MONOTONIC, &end_time) == 0) {
+        double elapsed = (double)(end_time.tv_sec - start_time.tv_sec) +
+                         (double)(end_time.tv_nsec - start_time.tv_nsec) / 1000000000.0;
+        fprintf(stderr, "[Downloader] Download time: %.2f seconds\n", elapsed);
+        if (strcmp(track->name, "largefile") == 0) {
+            fprintf(stderr, "[Downloader] 80-second requirement: %s\n",
+                    elapsed >= 80.0 ? "PASS" : "FAIL");
+        }
+    }
     error = NULL;
 done:
     free(job.active);
